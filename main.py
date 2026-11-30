@@ -35,6 +35,7 @@ from bot.services.internal_api import (
     startup_probe as internal_api_startup_probe,
 )
 from bot.services.runtime_mode import env_flag, saas_client_mode_enabled
+from bot.services.telegram_polling import prepare_polling
 from bot.services.admin_provisioning import start_admin_provisioning_worker, stop_admin_provisioning_worker
 from bot.services.access_replacement import start_access_replacement_worker, stop_access_replacement_worker
 from bot.services.startup_policy import (
@@ -289,7 +290,7 @@ async def main():
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
 
-    await bot.delete_webhook(drop_pending_updates=True)
+    await prepare_polling(bot)
 
     try:
         await dp.start_polling(bot)
