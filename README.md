@@ -56,6 +56,17 @@ Before deployment, edit `config.py` and set real values for:
 - payment provider settings
 - server settings through the admin panel
 
+For legal document buttons on the shared checkout confirmation screen, configure
+`PUBLIC_WEB_URL` in `config.py` to the actual published HTTPS Web origin, without
+a path, query, fragment or credentials. The Bot links to `/legal/user-agreement`
+and `/legal/privacy-policy` before the confirmation button for both one-time and
+recurring checkout. There is no fallback to the private Internal API address.
+An unset or invalid value adds no buttons and preserves the existing checkout
+and recovery behavior; configure and verify the actual documents before beta
+acceptance or opening sales. These buttons do not record a legal edition or
+replace original consent evidence. This source change alone does not establish
+publication, Telegram delivery, legal approval or payment acceptance.
+
 ## Panel TLS trust
 
 HTTPS panel requests and public subscription downloads verify both the certificate

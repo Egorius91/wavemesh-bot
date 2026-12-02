@@ -150,6 +150,41 @@ class CheckoutUITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.posts[0]["recurring_consent"]["amountRub"], 299)
         self.fallback.assert_not_awaited()
 
+    async def assert_document_buttons_before_confirmation(self, mode):
+        self.tariffs[0]["billing_mode"] = mode
+        with patch.object(ui.config, "PUBLIC_WEB_URL", "https://portal.example.invalid/", create=True):
+            _, confirm = await self.prepared()
+            text, buttons = self.last()
+            links = [(button.text, button.url) for button in buttons if button.url]
+            self.assertEqual(links, [
+                ("Пользовательское соглашение", "https://portal.example.invalid/legal/user-agreement"),
+                ("Политика конфиденциальности", "https://portal.example.invalid/legal/privacy-policy")])
+            confirmation = next(index for index, button in enumerate(buttons) if button.callback_data == confirm)
+            self.assertTrue(all(index < confirmation for index, button in enumerate(buttons) if button.url))
+            self.assertIn("Перед оплатой ознакомьтесь", text)
+            self.assertEqual(self.posts, [])
+            await self.feed(confirm)
+            self.assertEqual(len(self.posts), 1)
+            self.assertEqual(self.posts[0]["billing_mode"], mode)
+            self.assertIn("confirmed_terms" if mode == "ONE_TIME" else "recurring_consent", self.posts[0])
+
+    async def test_one_time_documents_precede_original_confirmation(self):
+        await self.assert_document_buttons_before_confirmation("ONE_TIME")
+
+    async def test_recurring_documents_precede_original_confirmation(self):
+        await self.assert_document_buttons_before_confirmation("RECURRING")
+
+    async def test_unset_or_invalid_public_site_does_not_change_original_intent_or_expose_input(self):
+        _, confirm = await self.prepared()
+        for value in (None, "", "https://fixture-user:fixture-password@portal.example.invalid"):
+            with self.subTest(value=value), patch.object(ui.config, "PUBLIC_WEB_URL", value, create=True):
+                await self.feed("buy_key")
+                text, buttons = self.last()
+                self.assertFalse(any(button.url for button in buttons))
+                self.assertEqual(self.callback("wmco_confirm:"), confirm)
+                self.assertNotIn("fixture-password", text)
+                self.assertEqual(self.posts, [])
+
     async def test_repeated_taps_restart_and_lost_response_stay_original(self):
         choice, confirm = await self.prepared()
         self.lost = True

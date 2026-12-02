@@ -30,6 +30,10 @@ TELEGRAM_API_URL = "https://api.telegram.org"
 # Формат: https://github.com/username/repo.git или git@github.com:username/repo.git
 GITHUB_REPO_URL = "https://github.com/plushkinv/YadrenoVPN.git"  # Укажите URL вашего репозитория
 
+# Публичный HTTPS origin Web для соглашения и политики в shared checkout.
+# Задаётся владельцем после проверки опубликованного сайта, без path/query/credentials.
+PUBLIC_WEB_URL = ""
+
 # Client Configuration Defaults
 DEFAULT_LIMIT_IP = 1  # Ограничение кол-ва одновременных подключений (1 ключ = 1 устройство)
 DEFAULT_TOTAL_GB = 1024 * 1024 * 1024 * 1024  # 1 TB в байтах (лимит трафика на ключ)
