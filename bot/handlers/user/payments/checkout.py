@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import config
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -9,6 +10,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from bot.services.checkout_contract import TERMINAL, intent_terms
+from bot.services.checkout_documents import checkout_document_links
 from bot.services.checkout_coordinator import CheckoutCoordinator
 from bot.services.internal_api import internal_api_client
 from bot.services.private_chat import private_actor_id
@@ -84,6 +86,11 @@ async def render(event, result, runner, *, key_id=None, expose_url=False):
                      "Нажимая «Согласен и оплатить», вы соглашаетесь на сохранение способа оплаты и автопродление на этих условиях.")
         else:
             text += "Платёжный сервис выберет WaveMesh. После окончания срока новых списаний не будет."
+        documents = checkout_document_links(getattr(config, "PUBLIC_WEB_URL", None))
+        if documents:
+            text += "\n\nПеред оплатой ознакомьтесь с пользовательским соглашением и политикой конфиденциальности."
+            for label, url in documents:
+                builder.row(InlineKeyboardButton(text=label, url=url))
         add(builder, "Согласен и оплатить" if recurring else "Подтвердить и оплатить", "wmco_confirm:"+row["id"])
         add(builder, "Отмена", "wmco_cancel:"+row["id"])
     else:
