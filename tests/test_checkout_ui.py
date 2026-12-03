@@ -14,6 +14,7 @@ from aiogram.types import CallbackQuery, Chat, Message, Update, User
 from bot.handlers.user.payments import checkout as ui
 from bot.services.checkout_contract import snapshot
 from bot.services.checkout_coordinator import CheckoutCoordinator
+from bot.services.checkout_legal import bundled_manifest, new_legal_consent
 from bot.services.internal_api import InternalApiError
 from database.admin_provisioning import connection_scope
 from database.checkout_intents import CheckoutJournal, ensure_schema
@@ -46,9 +47,13 @@ class CheckoutUITests(unittest.IsolatedAsyncioTestCase):
         self.owner, self.current, self.originals, self.posts, self.reject_posts = OWNER, None, {}, [], []
         self.fail_catalog, self.fail_current, self.lost = False, False, False
         self.tariffs = [deepcopy(TARIFF)]
+        self.legal_metadata = bundled_manifest()
+        public_site = patch.object(ui.config, "PUBLIC_WEB_URL", "https://portal.example.invalid", create=True)
+        public_site.start(); self.addCleanup(public_site.stop)
         self.client = SimpleNamespace(base_url="https://fixture.invalid", tenant_id="tenant-fixture", token="fixture-only",
             get_telegram_dashboard=AsyncMock(side_effect=self.dashboard), get_current_checkout=AsyncMock(side_effect=self.read_current),
             get_checkout=AsyncMock(side_effect=self.read_original), list_tariffs=AsyncMock(side_effect=self.catalog),
+            get_checkout_legal_documents=AsyncMock(side_effect=lambda: deepcopy(self.legal_metadata)),
             get_checkout_rejection=AsyncMock(return_value=False),
             create_order=AsyncMock(side_effect=self.create),
             reject_unadmitted_checkout=AsyncMock(side_effect=self.reject))
@@ -162,6 +167,7 @@ class CheckoutUITests(unittest.IsolatedAsyncioTestCase):
             confirmation = next(index for index, button in enumerate(buttons) if button.callback_data == confirm)
             self.assertTrue(all(index < confirmation for index, button in enumerate(buttons) if button.url))
             self.assertIn("Перед оплатой ознакомьтесь", text)
+            self.assertIn(bundled_manifest()["actionText"], text)
             self.assertEqual(self.posts, [])
             await self.feed(confirm)
             self.assertEqual(len(self.posts), 1)
@@ -181,7 +187,11 @@ class CheckoutUITests(unittest.IsolatedAsyncioTestCase):
                 await self.feed("buy_key")
                 text, buttons = self.last()
                 self.assertFalse(any(button.url for button in buttons))
-                self.assertEqual(self.callback("wmco_confirm:"), confirm)
+                self.assertFalse(any(b.callback_data == confirm for b in buttons))
+                self.assertTrue(any(b.callback_data.startswith("wmco_cancel:") for b in buttons if b.callback_data))
+                await self.feed(confirm)
+                row = self.journal.active(123, connection_scope(self.client), OWNER)
+                self.assertEqual(row["phase"], "PREPARED")
                 self.assertNotIn("fixture-password", text)
                 self.assertEqual(self.posts, [])
 
@@ -501,6 +511,56 @@ class CheckoutUITests(unittest.IsolatedAsyncioTestCase):
             conn.close()
         self.assertNotIn("https://", dumped)
         self.assertNotIn("fixture-only", dumped)
+
+
+    async def test_legal_fresh_metadata_outage_creates_no_local_intent_or_post(self):
+        self.client.get_checkout_legal_documents.side_effect = InternalApiError("PRIVATE_SYNTHETIC_LEGAL")
+        await self.feed(); choice = self.callback("wmco_select:"); await self.feed(choice)
+        self.assertIsNone(self.journal.active(123,connection_scope(self.client),OWNER))
+        self.assertEqual(self.posts, [])
+        text,buttons = self.last(); self.assertIn("Документы временно недоступны",text)
+        self.assertNotIn("PRIVATE_SYNTHETIC_LEGAL",text)
+        self.assertFalse(any(b.callback_data.startswith("wmco_confirm:") for b in buttons if b.callback_data))
+
+    async def test_legal_changed_after_presentation_keeps_prepared_and_hides_confirm(self):
+        _,confirm = await self.prepared(); row = self.journal.active(123,connection_scope(self.client),OWNER)
+        self.legal_metadata["documentSetHash"] = "f"*64
+        await self.feed(confirm)
+        kept = self.journal.owned(row["id"],123,connection_scope(self.client),OWNER)
+        self.assertEqual((kept["phase"],kept["payload"]),("PREPARED",row["payload"]))
+        self.assertEqual(self.posts,[])
+        text,buttons=self.last(); self.assertIn("Документы недоступны или обновились",text)
+        self.assertFalse(any(b.callback_data==confirm for b in buttons))
+        self.assertTrue(any(b.callback_data=="wmco_cancel:"+row["id"] for b in buttons))
+
+    async def test_legal_lost_post_repeated_confirmation_and_readback_ignore_current_documents(self):
+        _,confirm=await self.prepared();self.lost=True;await self.feed(confirm)
+        row=self.journal.active(123,connection_scope(self.client),OWNER)
+        reads=self.client.get_checkout_legal_documents.await_count
+        self.client.get_checkout_legal_documents.side_effect=InternalApiError("PRIVATE_SYNTHETIC_LEGAL")
+        await self.feed(confirm);await self.feed("buy_key")
+        kept=self.journal.owned(row["id"],123,connection_scope(self.client),OWNER)
+        self.assertEqual(kept["payload"],row["payload"])
+        self.assertEqual(len(self.posts),1)
+        self.assertEqual(self.posts[0]["legal_consent"],new_legal_consent(bundled_manifest()))
+        self.assertEqual(self.client.get_checkout_legal_documents.await_count,reads)
+        self.assertNotIn("PRIVATE_SYNTHETIC_LEGAL",self.last()[0])
+
+    async def test_legal_stale_prepared_cannot_display_todays_action_or_rebase(self):
+        _,confirm=await self.prepared();row=self.journal.active(123,connection_scope(self.client),OWNER)
+        payload=json.loads(row["payload"]);payload["legal_consent"]["documentSetHash"]="f"*64
+        conn=self.connect()
+        try:
+            conn.execute("UPDATE checkout_intents SET payload=? WHERE id=?",(json.dumps(payload,sort_keys=True),row["id"]))
+            conn.commit()
+        finally:conn.close()
+        await self.feed("buy_key");text,buttons=self.last()
+        self.assertNotIn(bundled_manifest()["actionText"],text)
+        self.assertFalse(any(b.callback_data==confirm for b in buttons))
+        await self.feed(confirm)
+        kept=self.journal.owned(row["id"],123,connection_scope(self.client),OWNER)
+        self.assertEqual(json.loads(kept["payload"]),payload)
+        self.assertEqual(kept["phase"],"PREPARED");self.assertEqual(self.posts,[])
 
 
 if __name__ == "__main__":

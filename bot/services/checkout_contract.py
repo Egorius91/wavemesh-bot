@@ -66,8 +66,11 @@ def intent_terms(payload):
     recurring = payload["billing_mode"] == "RECURRING"
     field = "recurring_consent" if recurring else "confirmed_terms"
     required = {"user_id", "tariff_id", "billing_mode", field} | ({"provider"} if recurring else set())
-    if not required <= set(payload) or set(payload) - required - {"provider", "access_id", "expected_previous_order_id"}:
+    if not required <= set(payload) or set(payload) - required - {"provider", "access_id", "expected_previous_order_id", "legal_consent"}:
         raise CheckoutContractError("INVALID_CHECKOUT_INTENT")
+    if "legal_consent" in payload:
+        from bot.services.checkout_legal import legal_consent
+        legal_consent(payload["legal_consent"])
     provider = payload.get("provider")
     if (recurring and provider != "YOOKASSA" or not recurring and "provider" in payload and provider not in {"YOOKASSA", "PLATEGA"}):
         raise CheckoutContractError("INVALID_CHECKOUT_INTENT")

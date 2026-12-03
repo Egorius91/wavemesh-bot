@@ -58,7 +58,7 @@ class CheckoutJournal(Journal):
         finally:
             conn.close()
 
-    def prepare(self, *, callback_key, actor, scope, owner, tariff, access_id=None, previous=None):
+    def prepare(self, *, callback_key, actor, scope, owner, tariff, access_id=None, previous=None, legal_consent=None):
         if type(actor) is not int or actor <= 0 or not isinstance(scope, str) or len(scope) != 64:
             raise JournalConflict("INVALID_CHECKOUT_ACTOR")
         request_key(callback_key)
@@ -71,6 +71,9 @@ class CheckoutJournal(Journal):
             payload["access_id"] = identity(access_id)
         if previous is not None:
             payload["expected_previous_order_id"] = identity(previous)
+        if legal_consent is not None:
+            from bot.services.checkout_legal import legal_consent as validate_legal_consent
+            payload["legal_consent"] = validate_legal_consent(legal_consent)
         intent_terms(payload)
         if not isinstance(tariff["name"], str) or not 1 <= len(tariff["name"]) <= 300:
             raise JournalConflict("INVALID_CHECKOUT_NAME")
