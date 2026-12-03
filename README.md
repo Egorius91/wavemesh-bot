@@ -56,16 +56,29 @@ Before deployment, edit `config.py` and set real values for:
 - payment provider settings
 - server settings through the admin panel
 
-For legal document buttons on the shared checkout confirmation screen, configure
-`PUBLIC_WEB_URL` in `config.py` to the actual published HTTPS Web origin, without
-a path, query, fragment or credentials. The Bot links to `/legal/user-agreement`
-and `/legal/privacy-policy` before the confirmation button for both one-time and
-recurring checkout. There is no fallback to the private Internal API address.
-An unset or invalid value adds no buttons and preserves the existing checkout
-and recovery behavior; configure and verify the actual documents before beta
-acceptance or opening sales. These buttons do not record a legal edition or
-replace original consent evidence. This source change alone does not establish
-publication, Telegram delivery, legal approval or payment acceptance.
+For a new document-bound checkout, configure `PUBLIC_WEB_URL` in `config.py`
+to the owner-approved published HTTPS Web origin, without a path, query, fragment
+or credentials. The Bot displays `/legal/user-agreement`, `/legal/privacy-policy`
+and the explicit document action before one-time or recurring confirmation.
+There is no fallback to the private Internal API address. An unset or invalid
+origin leaves a prepared purchase unconfirmed with cancellation available;
+existing/unknown-payment recovery remains available.
+
+Deploy the matching SaaS metadata/witness API before this client. Fresh preparation
+reads its existing `catalog:read` endpoint `catalog/checkout-legal-documents` and
+requires the complete metadata to match `bot/services/checkout-legal-manifest.json`.
+The original selection is frozen in the prepared payload; PREPARED alone is not
+a customer's accepted payment or server consent receipt. Explicit confirmation
+rechecks metadata before the one durable claim/POST. Changed or unavailable
+documents cannot replace the original selection or trigger another POST.
+
+The Bot manifest is a pinned copy of the reviewed canonical SaaS manifest. Update
+its documented hash/vectors with approved source changes; never overwrite pending
+payloads with a new edition. Older payloads remain unmodified. Before paid-beta
+sales the deployed API must enforce `CHECKOUT_LEGAL_CONSENT_REQUIRED=true`, and
+actual publication, matching documents, Telegram delivery and the bound durable
+receipt must be verified. Local tests or a draft hash do not establish owner legal
+approval, real customer consent, deployment or payment acceptance.
 
 ## Panel TLS trust
 

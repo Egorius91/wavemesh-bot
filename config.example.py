@@ -7,7 +7,8 @@ BOT_TOKEN = "0000000000:TEST_TOKEN_FOR_IMPORT_CHECKS_ONLY"
 ADMIN_IDS = [123456789]
 
 # Public Web origin for legal links on shared checkout, e.g. https://portal.example.invalid.
-# Leave unset until the owner confirms the actual published site; no Internal API fallback.
+# Set only after the owner confirms the published site; no Internal API fallback.
+# Unset/invalid blocks fresh confirmation, while original payment recovery remains available.
 PUBLIC_WEB_URL = ""
 
 # Repository used by the in-bot update mechanism.

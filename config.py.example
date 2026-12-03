@@ -32,6 +32,7 @@ GITHUB_REPO_URL = "https://github.com/plushkinv/YadrenoVPN.git"  # Укажит�
 
 # Публичный HTTPS origin Web для соглашения и политики в shared checkout.
 # Задаётся владельцем после проверки опубликованного сайта, без path/query/credentials.
+# Без корректного origin новое подтверждение заблокировано; чтение прежней оплаты доступно.
 PUBLIC_WEB_URL = ""
 
 # Client Configuration Defaults
