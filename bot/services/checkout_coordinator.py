@@ -6,6 +6,7 @@ import json
 
 from bot.services.checkout_contract import TERMINAL, dispatch_payload, identity, tariff
 from bot.services.internal_api import InternalApiError
+from bot.services.checkout_legal import CheckoutLegalDocumentsError, current_legal_action, new_legal_consent
 from database.admin_provisioning import JournalConflict, connection_scope
 from database.checkout_intents import CheckoutJournal
 
@@ -22,6 +23,12 @@ class CheckoutCoordinator:
         user = dashboard.get("user") if isinstance(dashboard, dict) else None
         owner = identity(user.get("user_id") if isinstance(user, dict) else None)
         return owner, connection_scope(self.client), dashboard
+
+    async def _new_legal_consent(self):
+        try:
+            return new_legal_consent(await self.client.get_checkout_legal_documents())
+        except InternalApiError as error:
+            raise CheckoutLegalDocumentsError() from error
 
     async def prepare(self, actor, callback_key, tariff_id, *, access_id=None, previous=None):
         owner, scope, dashboard = await self.context(actor)
@@ -45,8 +52,11 @@ class CheckoutCoordinator:
         if len(matches) != 1:
             raise JournalConflict("CHECKOUT_TARIFF_UNAVAILABLE")
         selected = tariff(matches[0])
+        legal = await self._new_legal_consent()
+        if connection_scope(self.client) != scope:
+            raise JournalConflict("CHECKOUT_OWNER_CHANGED")
         row = self.journal.prepare(callback_key=callback_key, actor=actor, scope=scope, owner=owner, tariff=selected,
-                                   access_id=access_id, previous=previous)
+                                   access_id=access_id, previous=previous, legal_consent=legal)
         return {"operation": row, "current": None}
 
     @staticmethod
@@ -72,6 +82,12 @@ class CheckoutCoordinator:
                 (current is None or current["order_id"] != previous or current["payment_status"] not in TERMINAL)):
             # This operation is still provably local; show current, never silently rebase.
             return {"operation": row, "current": current, "original": None, "unresolved": True}
+        if "legal_consent" in payload:
+            current_legal_action(payload["legal_consent"])
+            if await self._new_legal_consent() != payload["legal_consent"]:
+                raise CheckoutLegalDocumentsError()
+        if connection_scope(self.client) != scope:
+            raise JournalConflict("CHECKOUT_OWNER_CHANGED")
         # Commit before the only network POST. A failed/ambiguous commit cannot dispatch.
         if self.journal.claim_confirmed(operation_id, actor, scope, owner):
             try:

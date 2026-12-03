@@ -11,6 +11,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from bot.services.checkout_contract import TERMINAL, intent_terms
 from bot.services.checkout_documents import checkout_document_links
+from bot.services.checkout_legal import CheckoutLegalDocumentsError, current_legal_action
 from bot.services.checkout_coordinator import CheckoutCoordinator
 from bot.services.internal_api import internal_api_client
 from bot.services.private_chat import private_actor_id
@@ -60,6 +61,21 @@ async def failure(event):
     await send(event, UNKNOWN, builder)
 
 
+def legal_presentation(payload):
+    documents = checkout_document_links(getattr(config, "PUBLIC_WEB_URL", None))
+    action = current_legal_action(payload["legal_consent"]) if "legal_consent" in payload else None
+    if action is not None and len(documents) != 2:
+        raise CheckoutLegalDocumentsError()
+    return documents, action
+
+
+async def legal_failure(event):
+    builder = buttons()
+    add(builder, "Проверить исходную оплату", "wmco_current")
+    navigation(builder)
+    await send(event, "Документы временно недоступны или обновились. Перед новой покупкой заново выберите тариф и подтвердите условия.", builder)
+
+
 async def render(event, result, runner, *, key_id=None, expose_url=False):
     actor = private_actor_id(event)
     if actor is None:
@@ -86,11 +102,22 @@ async def render(event, result, runner, *, key_id=None, expose_url=False):
                      "Нажимая «Согласен и оплатить», вы соглашаетесь на сохранение способа оплаты и автопродление на этих условиях.")
         else:
             text += "Платёжный сервис выберет WaveMesh. После окончания срока новых списаний не будет."
-        documents = checkout_document_links(getattr(config, "PUBLIC_WEB_URL", None))
+        try:
+            documents, legal_action = legal_presentation(payload)
+            if result.get("legal_unavailable"):
+                raise CheckoutLegalDocumentsError()
+        except CheckoutLegalDocumentsError:
+            text += "\n\nДокументы недоступны или обновились. Отмените неподтверждённую покупку и выберите тариф заново."
+            add(builder, "Отмена", "wmco_cancel:"+row["id"])
+            navigation(builder)
+            await send(event, text, builder)
+            return
         if documents:
             text += "\n\nПеред оплатой ознакомьтесь с пользовательским соглашением и политикой конфиденциальности."
             for label, url in documents:
                 builder.row(InlineKeyboardButton(text=label, url=url))
+        if legal_action:
+            text += "\n\nНажимая кнопку оплаты, я подтверждаю: " + escape_html(legal_action)
         add(builder, "Согласен и оплатить" if recurring else "Подтвердить и оплатить", "wmco_confirm:"+row["id"])
         add(builder, "Отмена", "wmco_cancel:"+row["id"])
     else:
@@ -192,6 +219,8 @@ async def entry(event):
         runner = coordinator()
         # Readback is independent of the current catalog and creation gates.
         await catalog(event, runner, key_id=key_id)
+    except CheckoutLegalDocumentsError:
+        await legal_failure(event)
     except Exception:
         await failure(event)
 
@@ -246,6 +275,8 @@ async def legacy_selection(event):
         else:
             raise JournalConflict("INVALID_CHECKOUT_CALLBACK")
         await select(event, tariff_id=tariff_id, key_id=key_id, legacy_provider=provider)
+    except CheckoutLegalDocumentsError:
+        await legal_failure(event)
     except Exception:
         await failure(event)
 
@@ -271,7 +302,15 @@ async def action(event):
             elif kind == "reject":
                 result = await runner.reject_unadmitted(actor, ref)
             else:
-                result = await runner.confirm(actor, ref)
+                try:
+                    owner, scope, _ = await runner.context(actor)
+                    original = runner.journal.owned(ref, actor, scope, owner)
+                    if original["phase"] == "PREPARED":
+                        legal_presentation(json.loads(original["payload"]))
+                    result = await runner.confirm(actor, ref)
+                except CheckoutLegalDocumentsError:
+                    result = await runner.recover(actor, ref)
+                    result["legal_unavailable"] = True
             await render(event, result, runner)
             return
         owner, scope, _ = await runner.context(actor)
@@ -293,6 +332,8 @@ async def action(event):
             await catalog(event, runner, key_id=payload["key_id"], previous=current["order_id"])
         else:
             await render(event, result, runner, key_id=payload["key_id"])
+    except CheckoutLegalDocumentsError:
+        await legal_failure(event)
     except Exception:
         await failure(event)
 

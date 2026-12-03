@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "documents": {
+    "version": 1,
+    "rendererVersion": 1,
+    "agreement": {
+      "path": "/legal/user-agreement",
+      "sha256": "04c3b049ce3da9037cfde4cd146372ffba8e62493c3f378c201c643a4f922610"
+    },
+    "privacy": {
+      "path": "/legal/privacy-policy",
+      "sha256": "b1e9ff6df89253d186d0bafcfdaaa80ca6c615cd4266d861ef2d4f38d48d204f"
+    },
+    "actionTextSha256": "8974f6c86b07b45633971890d78919d4361e83b927a3a437e8303c5eb2367ec3"
+  },
+  "documentSetHash": "c42a6dbce22632cd7e2455bcabf67aaf0502d1a442543c8d8447ae741cc8acb3",
+  "actionText": "Я принимаю пользовательское соглашение и ознакомился с политикой конфиденциальности."
+}

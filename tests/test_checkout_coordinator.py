@@ -6,12 +6,14 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 
 from aiohttp import web
 
 from bot.services.checkout_contract import CheckoutContractError, rejection_proof, snapshot
 from bot.services.checkout_coordinator import CheckoutCoordinator
+from bot.services.checkout_legal import CheckoutLegalDocumentsError, bundled_manifest, new_legal_consent
+from bot.services.checkout_contract import tariff
 from bot.services.internal_api import InternalApiError, WaveMeshInternalApiClient
 from database.admin_provisioning import JournalConflict, connection_scope
 from database.checkout_intents import CheckoutJournal, ensure_schema
@@ -42,6 +44,7 @@ class CheckoutTests(unittest.IsolatedAsyncioTestCase):
         self.journal = CheckoutJournal(self.connect)
         self.owner, self.current, self.originals = OWNER, None, {}
         self.posts, self.requests, self.catalog = [], [], [deepcopy(TARIFF)]
+        self.legal_metadata, self.legal_status, self.legal_reads = bundled_manifest(), 200, 0
         self.post_mode, self.discovery_status, self.original_status = "success", 200, 200
         self.reject_posts, self.reject_mode = [], "success"
         self.rejections, self.proof_status, self.proof_body = set(), 200, PROOF.copy()
@@ -74,6 +77,10 @@ class CheckoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.headers["x-wavevpn-tenant-id"], "tenant-fixture")
         if request.path == "/bot/users/123/dashboard":
             return web.json_response({"user": {"user_id": self.owner}, "accesses": self.accesses})
+        if request.path == "/catalog/checkout-legal-documents":
+            self.assertEqual(request.method, "GET")
+            self.legal_reads += 1
+            return web.json_response(self.legal_metadata, status=self.legal_status)
         if request.path == "/catalog/tariffs":
             return web.json_response(self.catalog)
         if request.path == "/bot/orders/checkout/current":
@@ -127,6 +134,9 @@ class CheckoutTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 conn.close()
             self.posts.append((key, body))
+            if self.post_mode == "lost-before-admission":
+                request.transport.close()
+                return web.Response()
             if self.post_mode in {"reject", "lost-reject"}:
                 self.rejections.add(key)
                 self.current = wire("competing-order-123")
@@ -170,7 +180,7 @@ class CheckoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["original"]["provider"], "PLATEGA")
         self.assertEqual(len(self.posts), 1)
         body = self.posts[0][1]
-        self.assertEqual(set(body), {"user_id", "tariff_id", "billing_mode", "return_channel", "confirmed_terms"})
+        self.assertEqual(set(body), {"user_id", "tariff_id", "billing_mode", "return_channel", "confirmed_terms", "legal_consent"})
         self.assertEqual(body["confirmed_terms"], json.loads(row["payload"])["confirmed_terms"])
         self.assertEqual(self.journal.owned(row["id"], 123, connection_scope(self.client), OWNER)["request_key"], row["request_key"])
 
@@ -611,6 +621,107 @@ class CheckoutTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(conn.execute("SELECT id FROM checkout_intents").fetchone()[0], row["id"])
         finally:
             conn.close()
+
+
+    async def test_legal_metadata_failures_allocate_no_intent_or_callback(self):
+        for status, value in [(503, bundled_manifest()), (200, bundled_manifest() | {"documentSetHash": "f"*64}),
+                              (200, bundled_manifest() | {"password": "PRIVATE_SYNTHETIC_METADATA"})]:
+            with self.subTest(status=status, value=value):
+                self.legal_status, self.legal_metadata = status, value
+                with self.assertRaises(CheckoutLegalDocumentsError):
+                    await self.prepare()
+                conn = self.connect()
+                try:
+                    self.assertEqual(conn.execute("SELECT count(*) FROM checkout_intents").fetchone()[0], 0)
+                    self.assertEqual(conn.execute("SELECT count(*) FROM checkout_callbacks").fetchone()[0], 0)
+                finally:
+                    conn.close()
+                self.assertEqual(self.posts, [])
+
+    async def test_legal_recheck_before_claim_preserves_original_until_explicit_retry(self):
+        row = await self.prepare(); original = row["payload"]
+        self.assertEqual(json.loads(original)["legal_consent"], new_legal_consent(bundled_manifest()))
+        self.legal_status = 503
+        with self.assertRaises(CheckoutLegalDocumentsError):
+            await self.runner.confirm(123, row["id"])
+        kept = self.journal.owned(row["id"], 123, connection_scope(self.client), OWNER)
+        self.assertEqual((kept["phase"], kept["confirmed_at"], kept["payload"], kept["request_key"]),
+                         ("PREPARED", None, original, row["request_key"]))
+        self.assertEqual(self.posts, [])
+        self.legal_status = 200
+        await self.runner.confirm(123, row["id"])
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.posts[0][0], row["request_key"])
+        self.assertEqual(self.posts[0][1]["legal_consent"], json.loads(original)["legal_consent"])
+
+    async def test_legal_changed_catalog_before_confirm_never_claims_or_rebases(self):
+        row = await self.prepare(); self.legal_metadata["documents"]["privacy"]["sha256"] = "f"*64
+        with self.assertRaises(CheckoutLegalDocumentsError):
+            await self.runner.confirm(123, row["id"])
+        kept = self.journal.owned(row["id"], 123, connection_scope(self.client), OWNER)
+        self.assertEqual(kept["payload"], row["payload"])
+        self.assertEqual(kept["phase"], "PREPARED")
+        self.assertEqual(self.posts, [])
+
+    async def test_legal_outage_cannot_block_alias_restart_or_dispatched_recovery(self):
+        row = await self.prepare(); self.post_mode = "lost"
+        await self.runner.confirm(123, row["id"]); reads = self.legal_reads
+        self.legal_status = 503
+        restarted = CheckoutCoordinator(self.client, CheckoutJournal(self.connect))
+        for operation in [await restarted.confirm(123, row["id"]),
+                          await restarted.prepare(123, "callback-alias-legal", TARIFF["tariff_id"]),
+                          await restarted.recover(123, row["id"])]:
+            self.assertEqual(operation["operation"]["id"], row["id"])
+            self.assertEqual(operation["operation"]["payload"], row["payload"])
+        self.assertEqual(self.legal_reads, reads)
+        self.assertEqual(len(self.posts), 1)
+
+    async def test_legal_unknown_rejection_sends_exact_original_despite_metadata_outage(self):
+        row = await self.prepare(); self.post_mode = "lost-before-admission"
+        await self.runner.confirm(123, row["id"])
+        self.legal_status = 503
+        reads = self.legal_reads
+        await self.runner.reject_unadmitted(123, row["id"])
+        self.assertEqual(len(self.reject_posts), 1)
+        self.assertEqual(self.reject_posts[0][1], json.loads(row["payload"]) | {"return_channel": "TELEGRAM"})
+        self.assertEqual(self.legal_reads, reads)
+
+    async def test_legal_legacy_payload_is_not_backfilled_or_gated_by_new_metadata(self):
+        row = self.journal.prepare(callback_key="callback-legacy-legal", actor=123, scope=connection_scope(self.client),
+            owner=OWNER, tariff=tariff(self.catalog[0]))
+        self.legal_status = 503
+        await self.runner.confirm(123, row["id"])
+        await self.runner.confirm(123, row["id"])
+        self.assertEqual(self.legal_reads, 0)
+        self.assertEqual(len(self.posts), 1)
+        self.assertNotIn("legal_consent", self.posts[0][1])
+        self.assertEqual(self.journal.owned(row["id"],123,connection_scope(self.client),OWNER)["payload"], row["payload"])
+
+    async def test_legal_historical_revision_stays_readable_but_prepared_cannot_adopt_current(self):
+        row = self.journal.prepare(callback_key="callback-old-docs-legal", actor=123, scope=connection_scope(self.client),
+            owner=OWNER, tariff=tariff(self.catalog[0]), legal_consent={"version":1,"documentSetHash":"f"*64,"accepted":True})
+        recovered = await self.runner.recover(123, row["id"])
+        self.assertEqual(recovered["operation"]["payload"], row["payload"])
+        with self.assertRaises(CheckoutLegalDocumentsError):
+            await self.runner.confirm(123, row["id"])
+        self.assertEqual(self.legal_reads, 0); self.assertEqual(self.posts, [])
+        self.journal.claim_confirmed(row["id"],123,connection_scope(self.client),OWNER)
+        self.current = wire(); self.originals[row["request_key"]] = self.current; self.legal_status = 503
+        recovered = await self.runner.recover(123, row["id"])
+        self.assertEqual(recovered["operation"]["payload"], row["payload"])
+        self.assertEqual(self.legal_reads, 0)
+
+    async def test_legal_scope_change_during_metadata_cannot_claim(self):
+        row = await self.prepare(); scope = connection_scope(self.client); token = self.client.token
+        async def changed():
+            self.client.token = "fixture-changed-token"
+            return bundled_manifest()
+        with patch.object(self.client,"get_checkout_legal_documents",AsyncMock(side_effect=changed)):
+            with self.assertRaises(JournalConflict):
+                await self.runner.confirm(123, row["id"])
+        self.client.token = token
+        self.assertEqual(self.journal.owned(row["id"],123,scope,OWNER)["phase"],"PREPARED")
+        self.assertEqual(self.posts, [])
 
 
 class SnapshotTests(unittest.TestCase):

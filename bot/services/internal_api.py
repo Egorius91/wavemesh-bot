@@ -210,6 +210,14 @@ class WaveMeshInternalApiClient:
                 retryable=True,
             ) from error
 
+    async def get_checkout_legal_documents(self) -> dict[str, Any]:
+        from bot.services.checkout_legal import matching_legal_manifest
+        payload = await self._request("GET", "catalog/checkout-legal-documents")
+        try:
+            return matching_legal_manifest(payload)
+        except ValueError as error:
+            raise InternalApiError("Checkout documents unavailable", code="CHECKOUT_LEGAL_DOCUMENTS_UNAVAILABLE") from error
+
     async def list_tariffs(self) -> list[dict[str, Any]]:
         payload = await self._request("GET", "catalog/tariffs")
         if not isinstance(payload, list):
@@ -340,6 +348,7 @@ class WaveMeshInternalApiClient:
         recurring_consent: dict[str, Any] | None = None,
         confirmed_terms: dict[str, Any] | None = None,
         expected_previous_order_id: str | None = None,
+        legal_consent: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Создаёт SaaS order и запрашивает безопасный возврат в Telegram."""
         if return_url and return_channel:
@@ -406,6 +415,18 @@ class WaveMeshInternalApiClient:
                     payload["expected_previous_order_id"] = identity(expected_previous_order_id)
             except ValueError as error:
                 raise InternalApiError("Invalid saved checkout intent", code="INTERNAL_API_INVALID_REQUEST") from error
+
+        if legal_consent is not None:
+            from bot.services.checkout_contract import request_key
+            from bot.services.checkout_legal import legal_consent as validate_legal_consent
+            try:
+                request_key(idempotency_key)
+                if (normalized_billing_mode == "ONE_TIME" and confirmed_terms is None
+                        or normalized_billing_mode == "RECURRING" and recurring_consent is None):
+                    raise ValueError("Explicit commercial terms required")
+                payload["legal_consent"] = validate_legal_consent(legal_consent)
+            except ValueError as error:
+                raise InternalApiError("Invalid checkout legal selection", code="INTERNAL_API_INVALID_REQUEST") from error
 
         result = await self._request(
             "POST",
