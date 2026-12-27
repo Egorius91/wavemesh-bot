@@ -24,6 +24,14 @@ def ensure_schema(conn):
     )""")
 
 
+def _usage_floor(*values):
+    # Pre-upgrade operations have no recorded observation. A missing value is
+    # not proof of zero usage and must not grant a new dispatch or completion.
+    if any(type(value) is not int or not 0 <= value <= 2**63 - 1 for value in values):
+        raise JournalConflict("REPLACEMENT_USAGE_UNVERIFIED")
+    return max(values)
+
+
 class ReplacementJournal(Journal):
     def get(self, operation_id):
         conn = self.connect()
@@ -92,7 +100,7 @@ class ReplacementJournal(Journal):
             conn.execute("INSERT INTO access_replacement_callbacks VALUES (?,?)", (callback_key, row["id"]))
             return row
 
-    def prepare(self, *, callback_key, scope, binding, expected_version, previous_id=None):
+    def prepare(self, *, callback_key, scope, binding, expected_version, observed_used, previous_id=None):
         if type(expected_version) is not int or not 1 <= expected_version <= 2_147_483_646:
             raise JournalConflict("INVALID_REPLACEMENT_VERSION")
         for field in ("tenant_id", "access_id", "node_id", "saas_user_id"):
@@ -101,27 +109,45 @@ class ReplacementJournal(Journal):
             existing = conn.execute("""SELECT r.* FROM access_replacements r JOIN access_replacement_callbacks c
                 ON c.operation_id=r.id WHERE c.callback_key=?""", (callback_key,)).fetchone()
             if existing:
-                return self._actor(existing, binding["telegram_id"], scope)
+                # A concurrent prepare may already have registered this callback
+                # while the worker was awaiting the dashboard. Bind only the same
+                # unresolved operation, never write through an old callback.
+                row = self._actor(existing, binding["telegram_id"], scope)
+                if (row["phase"] in {"PREPARED", "QUEUED"} and row["expected_version"] == expected_version
+                        and all(row[f] == binding[f] for f in
+                                ("tenant_id", "access_id", "key_id", "user_id", "node_id", "saas_user_id"))):
+                    key = self._canonical(conn, binding, {expected_version})
+                    floor = _usage_floor(row["traffic_used_floor"], key["traffic_used"], observed_used)
+                    conn.execute("UPDATE access_replacements SET traffic_used_floor=? WHERE id=?", (floor, row["id"]))
+                    row["traffic_used_floor"] = floor
+                return row
             if previous_id:
                 previous = conn.execute("SELECT * FROM access_replacements WHERE id=?", (previous_id,)).fetchone()
                 self._actor(previous, binding["telegram_id"], scope)
                 if (previous["phase"] not in {"DONE", "CANCELLED"} or previous["access_id"] != binding["access_id"]
                         or previous["key_id"] != binding["key_id"]):
                     raise JournalConflict("REPLACEMENT_UNRESOLVED")
-            self._canonical(conn, binding, {expected_version})
+            key = self._canonical(conn, binding, {expected_version})
+            floor = _usage_floor(key["traffic_used"], observed_used)
             existing = conn.execute("""SELECT * FROM access_replacements WHERE tenant_id=? AND access_id=?
                 AND phase NOT IN ('DONE','CANCELLED')""", (binding["tenant_id"], binding["access_id"])).fetchone()
             if existing:
                 row = self._actor(existing, binding["telegram_id"], scope)
+                if (row["expected_version"] != expected_version or any(row[f] != binding[f]
+                        for f in ("key_id", "user_id", "node_id", "saas_user_id"))):
+                    raise JournalConflict("REPLACEMENT_BINDING_CHANGED")
+                floor = _usage_floor(row["traffic_used_floor"], floor)
+                conn.execute("UPDATE access_replacements SET traffic_used_floor=? WHERE id=?", (floor, row["id"]))
+                row["traffic_used_floor"] = floor
             else:
                 operation_id = uuid4().hex
                 now = self.clock()
                 conn.execute("""INSERT INTO access_replacements
                     (id,scope,tenant_id,access_id,node_id,saas_user_id,user_id,telegram_id,key_id,
-                     expected_version,request_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     expected_version,request_key,created_at,updated_at,traffic_used_floor) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (operation_id, scope, binding["tenant_id"], binding["access_id"], binding["node_id"],
                      binding["saas_user_id"], binding["user_id"], binding["telegram_id"], binding["key_id"],
-                     expected_version, "replace-"+operation_id, now, now))
+                     expected_version, "replace-"+operation_id, now, now, floor))
                 row = dict(conn.execute("SELECT * FROM access_replacements WHERE id=?", (operation_id,)).fetchone())
             # Also bind messages opened during a pending operation, so replay after DONE stays original.
             conn.execute("INSERT INTO access_replacement_callbacks VALUES (?,?)", (callback_key, row["id"]))
@@ -176,13 +202,15 @@ class ReplacementJournal(Journal):
             raise JournalConflict("LEASE_LOST")
         return current
 
-    def dispatch(self, row):
+    def dispatch(self, row, *, observed_used):
         with self.transaction() as conn:
             current = self._owned(conn, row)
             if current["phase"] != "QUEUED":
                 raise JournalConflict("REPLACEMENT_ALREADY_DISPATCHED")
-            self._canonical(conn, current, {current["expected_version"]})
-            conn.execute("UPDATE access_replacements SET phase='DISPATCHED',updated_at=? WHERE id=?", (self.clock(), row["id"]))
+            key = self._canonical(conn, current, {current["expected_version"]})
+            floor = _usage_floor(current["traffic_used_floor"], key["traffic_used"], observed_used)
+            conn.execute("""UPDATE access_replacements SET phase='DISPATCHED',traffic_used_floor=?,
+                         updated_at=? WHERE id=?""", (floor, self.clock(), row["id"]))
         row["phase"] = "DISPATCHED"
 
     def observe(self, row, result):
@@ -244,9 +272,11 @@ class ReplacementJournal(Journal):
                     or material["desired_version"] != current["expected_version"]+1):
                 raise JournalConflict("REPLACEMENT_MATERIAL_CHANGED")
             key = self._canonical(conn, current, {current["expected_version"], current["expected_version"]+1})
+            floor = _usage_floor(current["traffic_used_floor"], key["traffic_used"],
+                                 int(access.get("traffic_used_bytes", "0")))
             apply_ready(conn, tenant_id=current["tenant_id"], saas_user_id=current["saas_user_id"],
                         user_id=current["user_id"], telegram_id=current["telegram_id"], key_id=current["key_id"],
                         tariff_id=key["tariff_id"], material=material, expires_at=access["expires_at"],
-                        traffic_limit=int(access["traffic_limit_bytes"]), traffic_used=int(access.get("traffic_used_bytes") or 0))
-            conn.execute("""UPDATE access_replacements SET phase='DONE',status='DONE',updated_at=?,lease_token=NULL,lease_until=0
-                WHERE id=?""", (self.clock(), row["id"]))
+                        traffic_limit=int(access["traffic_limit_bytes"]), traffic_used=floor)
+            conn.execute("""UPDATE access_replacements SET phase='DONE',status='DONE',traffic_used_floor=?,
+                updated_at=?,lease_token=NULL,lease_until=0 WHERE id=?""", (floor, self.clock(), row["id"]))

@@ -34,7 +34,7 @@ def _add_column(conn: sqlite3.Connection, table: str, column_def: str) -> None:
 INITIAL_VERSION = 21
 
 # Текущая версия схемы БД (инкрементируется при добавлении новых миграций)
-LATEST_VERSION = 47
+LATEST_VERSION = 48
 
 
 def _my_keys_item_template() -> str:
@@ -1499,6 +1499,11 @@ def migration_47(conn):
     ensure_schema(conn)
 
 
+def migration_48(conn):
+    # Unknown observations for existing operations stay NULL, never invented as zero.
+    _add_column(conn, "access_replacements", "traffic_used_floor INTEGER CHECK(traffic_used_floor >= 0)")
+
+
 MIGRATIONS = {
     22: migration_22,
     23: migration_23,
@@ -1526,6 +1531,7 @@ MIGRATIONS = {
     45: migration_45,
     46: migration_46,
     47: migration_47,
+    48: migration_48,
 }
 
 

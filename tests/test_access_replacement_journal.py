@@ -109,7 +109,7 @@ class Fixture:
 
     def prepare(self, alias="message-one"):
         return self.journal.prepare(callback_key=alias, scope=connection_scope(self.client),
-                                    binding=self.journal.binding(1, 123, "tenant"), expected_version=1)
+                                    binding=self.journal.binding(1, 123, "tenant"), expected_version=1, observed_used=10)
 
     def confirm(self, row):
         return self.journal.confirm(row["id"], 123, connection_scope(self.client))
@@ -124,7 +124,7 @@ def process_prepare(path):
     journal = ReplacementJournal(lambda: connection(path), lambda: 1000)
     binding = journal.binding(1, 123, "tenant")
     barrier_ready.wait(timeout=15)
-    row = journal.prepare(callback_key=f"process-{os.getpid()}", scope=connection_scope(FakeClient()), binding=binding, expected_version=1)
+    row = journal.prepare(callback_key=f"process-{os.getpid()}", scope=connection_scope(FakeClient()), binding=binding, expected_version=1, observed_used=10)
     return row["id"], os.getpid()
 
 
@@ -135,7 +135,7 @@ def process_confirm(args):
     journal.confirm(operation_id, 123, connection_scope(FakeClient()))
     row = journal.claim(operation_id, explicit=True)
     if row:
-        journal.dispatch(row)
+        journal.dispatch(row, observed_used=10)
     return bool(row), os.getpid()
 
 
@@ -164,12 +164,12 @@ class JournalTests(Fixture, TestCase):
         self.now += 121
         new = self.journal.claim(row["id"])
         with self.assertRaisesRegex(JournalConflict, "LEASE_LOST"):
-            self.journal.dispatch(old)
-        self.journal.dispatch(new)
+            self.journal.dispatch(old, observed_used=10)
+        self.journal.dispatch(new, observed_used=10)
         self.now += 121
         latest = self.journal.claim(row["id"])
         with self.assertRaisesRegex(JournalConflict, "ALREADY_DISPATCHED"):
-            self.journal.dispatch(latest)
+            self.journal.dispatch(latest, observed_used=10)
         with self.assertRaisesRegex(JournalConflict, "LEASE_LOST"):
             self.journal.release(new)
 
@@ -179,7 +179,7 @@ class JournalTests(Fixture, TestCase):
         self.assertEqual(self.confirm(row)["phase"], "CANCELLED")
         self.assertIsNone(self.journal.claim(row["id"], explicit=True))
         second = self.journal.prepare(callback_key="second", scope=connection_scope(self.client),
-                                      binding=self.journal.binding(1,123,"tenant"), expected_version=1, previous_id=row["id"])
+                                      binding=self.journal.binding(1,123,"tenant"), expected_version=1, observed_used=10, previous_id=row["id"])
         self.journal.cancel(second["id"],123,connection_scope(self.client))
         self.assertEqual(self.confirm(second)["phase"], "CANCELLED")
 
@@ -293,7 +293,7 @@ class WorkerTests(Fixture, IsolatedAsyncioTestCase):
     async def test_crash_after_dispatch_marker_but_before_network_does_not_resend(self):
         row = self.confirm(self.prepare())
         claimed = self.journal.claim(row["id"])
-        self.journal.dispatch(claimed)
+        self.journal.dispatch(claimed, observed_used=10)
         self.now += 121
         pending = await self.runner.reconcile(row["id"],explicit=True)
         self.assertEqual(pending["phase"],"DISPATCHED")
@@ -387,6 +387,137 @@ class WorkerTests(Fixture, IsolatedAsyncioTestCase):
         with self.assertRaises(JournalConflict):
             await self.runner.prepare("new-message",1,123)
         self.assertEqual(self.client.calls,[])
+
+
+class CounterTests(Fixture, IsolatedAsyncioTestCase):
+    def setUp(self):
+        super().setUp()
+        original = self.client.get_telegram_dashboard
+        self.counter = 1
+
+        async def dashboard(telegram_id):
+            data = await original(telegram_id)
+            access = data["accesses"][0]
+            if self.counter is ...:
+                del access["traffic_used_bytes"]
+            else:
+                access["traffic_used_bytes"] = self.counter
+            return data
+
+        self.client.get_telegram_dashboard = dashboard
+
+    async def test_counter_formats(self):
+        binding = self.journal.binding(1, 123, "tenant")
+        for value in (0, 1, 2**53-1, "0", "10", str(2**63-1), ...):
+            with self.subTest(value=value):
+                self.counter = value
+                access, _ = await self.runner.ready_data(binding, 1)
+                self.assertIs(access.get("traffic_used_bytes", ...), value)
+        self.assertEqual(self.client.calls, [])
+
+    async def test_invalid_or_inexact_usage_cannot_prepare(self):
+        for value in (False, True, 0.0, 1.5, None, [], {}, -1, 2**53, 2**63-1,
+                      "", "+1", "-1", "1.0", " 1", "1\n", str(2**63)):
+            with self.subTest(value=value):
+                self.counter = value
+                with self.assertRaisesRegex(JournalConflict, "REPLACEMENT_NOT_READY"):
+                    await self.runner.prepare("bad", 1, 123)
+        self.assertEqual(self.sql("SELECT id FROM access_replacements"), [])
+        self.assertEqual(self.client.calls, [])
+
+    async def test_numeric_usage_after_lost_response(self):
+        query = "SELECT id,expires_at,traffic_limit,traffic_used FROM vpn_keys"
+        before, = self.sql(query)
+        row = self.confirm(await self.runner.prepare("numeric", 1, 123))
+        self.client.lost_response = self.client.hidden = True
+        pending = await self.runner.reconcile(row["id"], explicit=True)
+        self.assertEqual(pending["status"], "TIMEOUT")
+        self.assertEqual(self.sql(query), [before])
+        self.client.hidden = False
+        self.counter = 2**53
+        restarted = ReplacementWorker(self.client, ReplacementJournal(self.connect, lambda: self.now))
+        blocked = await restarted.reconcile(row["id"], explicit=True)
+        self.assertEqual(blocked["status"], "MANUAL_REVIEW")
+        self.assertEqual(self.sql(query), [before])
+        self.counter = 55
+        done = await restarted.reconcile(row["id"], explicit=True)
+        self.assertEqual(done["status"], "DONE")
+        self.assertEqual(self.sql(query), [dict(before, traffic_used=55)])
+        self.assertEqual(len(self.client.calls), 1)
+        self.assertEqual(self.client.reads, [("access-1", row["request_key"], 1)] * 3)
+
+    async def test_low_numeric_usage_preserves_local_maximum(self):
+        row = self.confirm(await self.runner.prepare("one-byte", 1, 123))
+        done = await self.runner.reconcile(row["id"], explicit=True)
+        self.assertEqual(done["status"], "DONE")
+        self.assertEqual(self.sql("SELECT traffic_used FROM vpn_keys"), [{"traffic_used": 20}])
+
+
+    async def test_prepared_max_survives_worker_recreation_and_lost_ack(self):
+        query = "SELECT id,expires_at,traffic_limit,traffic_used FROM vpn_keys"
+        before, = self.sql(query)
+        self.counter = "55"
+        row = self.confirm(await self.runner.prepare("prepare-high", 1, 123))
+        self.assertEqual(self.sql(query), [before])
+        self.client.hidden = self.client.lost_response = True
+        self.counter = "1"
+        pending = await self.runner.reconcile(row["id"], explicit=True)
+        self.assertEqual(pending["status"], "TIMEOUT")
+        self.assertEqual(self.sql(query), [before])
+        self.client.hidden = False
+        worker = ReplacementWorker(self.client, ReplacementJournal(self.connect, lambda: self.now))
+        done = await worker.reconcile(row["id"], explicit=True)
+        self.assertEqual(done["status"], "DONE")
+        self.assertEqual(self.sql(query), [dict(before, traffic_used=55)])
+        self.assertEqual(len(self.client.calls), 1)
+        self.assertEqual(self.client.reads, [("access-1", row["request_key"], 1)] * 2)
+
+    async def test_dispatch_max_and_no_change_before_confirmation(self):
+        self.counter = "21"
+        row = await self.runner.prepare("dispatch-high", 1, 123)
+        self.assertEqual(self.sql("SELECT traffic_used FROM vpn_keys"), [{"traffic_used": 20}])
+        self.confirm(row)
+        self.counter = 55
+        original = self.client.replace_access
+
+        async def change_after_dispatch(**kwargs):
+            self.counter = "1"
+            return await original(**kwargs)
+
+        self.client.replace_access = change_after_dispatch
+        done = await self.runner.reconcile(row["id"], explicit=True)
+        self.assertEqual(done["status"], "DONE")
+        self.assertEqual(self.sql("SELECT traffic_used FROM vpn_keys"), [{"traffic_used": 55}])
+        self.assertEqual(len(self.client.calls), 1)
+
+    async def test_pre_upgrade_unknown_floor_never_reissues(self):
+        self.counter = 20
+        row = self.confirm(await self.runner.prepare("pending-before-upgrade", 1, 123))
+        self.sql("UPDATE access_replacements SET traffic_used_floor=NULL")
+        held = await self.runner.reconcile(row["id"], explicit=True)
+        self.assertEqual(held["status"], "MANUAL_REVIEW")
+        self.assertEqual(held["phase"], "QUEUED")
+        self.assertEqual(self.client.calls, [])
+        self.assertEqual(self.sql("SELECT traffic_used FROM vpn_keys"), [{"traffic_used": 20}])
+
+
+    async def test_upgrade_preserves_uncertain_operation_without_replay(self):
+        row = self.confirm(await self.runner.prepare("already-sent", 1, 123))
+        self.client.hidden = self.client.lost_response = True
+        pending = await self.runner.reconcile(row["id"], explicit=True)
+        self.assertEqual(pending["phase"], "DISPATCHED")
+        # A v47-shaped fixture. The upgrade must not manufacture usage evidence.
+        with self.connect() as conn:
+            conn.execute("ALTER TABLE access_replacements DROP COLUMN traffic_used_floor")
+            MIGRATIONS[48](conn)
+            MIGRATIONS[48](conn)
+        conn.close()
+        self.assertEqual(self.journal.get(row["id"]), dict(pending, traffic_used_floor=None))
+        self.client.hidden = False
+        held = await self.runner.reconcile(row["id"], explicit=True)
+        self.assertEqual(held["status"], "MANUAL_REVIEW")
+        self.assertEqual(len(self.client.calls), 1)
+        self.assertEqual(self.sql("SELECT traffic_used FROM vpn_keys"), [{"traffic_used": 20}])
 
 
 class ContractTests(TestCase):
