@@ -7,8 +7,10 @@ import base64
 import urllib.parse
 import io
 import logging
-import qrcode
 from typing import Dict, Any
+
+import qrcode
+from qrcode.image.pure import PyPNGImage
 
 logger = logging.getLogger(__name__)
 
@@ -569,10 +571,7 @@ def generate_qr_code(data: str) -> bytes:
     qr.add_data(data)
     qr.make(fit=True)
 
-    img = qr.make_image(fill_color="black", back_color="white")
-    
-    img_byte_arr = io.BytesIO()
-    img.save(img_byte_arr, format='PNG')
-    img_byte_arr.seek(0)
-    
-    return img_byte_arr.getvalue()
+    image = qr.make_image(image_factory=PyPNGImage)
+    buffer = io.BytesIO()
+    image.save(buffer)
+    return buffer.getvalue()
