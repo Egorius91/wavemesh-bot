@@ -86,6 +86,17 @@ class ProvisioningWorker:
                 if result["status"].upper() in {"FAILED", "REVOKED", "SUSPENDED", "EXPIRED"}:
                     self.journal.release(row, status="FAILED", error="SAAS_PROVISIONING_TERMINAL")
                     return self.journal.get(operation_id)
+                # READY can describe material from an earlier operation. Only
+                # the original request and its pinned command can complete this row.
+                if (result.get("request_status") == "FAILED" or result.get("command_status") in
+                        {"PERMANENT_FAILED", "CANCELLED", "ROLLED_BACK", "ROLLBACK_FAILED"}):
+                    raise JournalConflict("SAAS_PROVISIONING_INCONSISTENT")
+                if (result.get("request_status") != "SUCCEEDED" or result.get("command_status") != "SUCCEEDED"
+                        or result["status"] != "READY"):
+                    pending = self.journal.clock() - row["created_at"] < 900
+                    self.journal.release(row, status="PENDING" if pending else "TIMEOUT",
+                                         error="SAAS_PROVISIONING_UNCONFIRMED")
+                    return self.journal.get(operation_id)
                 access = self.access(await self.dashboard(row), row)
                 if access["access_id"] != row["access_id"] or access.get("authority") != "managed":
                     raise JournalConflict("SAAS_ACCESS_BINDING_CHANGED")
