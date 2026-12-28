@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 
+LEGACY_SUBSCRIPTION_BILLING_FLAG = "WAVEMESH_LEGACY_SUBSCRIPTION_BILLING_ENABLED"
+
 
 def env_flag(name: str, default: bool = False) -> bool:
     """Read a conventional boolean environment variable."""
@@ -27,6 +29,18 @@ def legacy_commercial_writes_enabled() -> bool:
     if saas_client_mode_enabled():
         return False
     return env_flag("WAVEMESH_LEGACY_COMMERCIAL_WRITES_ENABLED", default=True)
+
+
+def legacy_subscription_billing_enabled() -> bool:
+    """A scheduler opt-in never grants commercial write authority."""
+    return legacy_commercial_writes_enabled() and env_flag(
+        LEGACY_SUBSCRIPTION_BILLING_FLAG, default=True
+    )
+
+
+def require_legacy_subscription_billing() -> None:
+    if not legacy_subscription_billing_enabled():
+        raise RuntimeError("LEGACY_SUBSCRIPTION_BILLING_DISABLED")
 
 
 def legacy_xui_writes_enabled() -> bool:

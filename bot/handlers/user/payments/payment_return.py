@@ -21,6 +21,7 @@ from bot.services.internal_api import (
     schedule_telegram_user_upsert,
 )
 from bot.utils.text import safe_edit_or_send
+from bot.services.private_diagnostics import api_failure, failure_location
 from bot.services.private_chat import private_actor_id, private_message_for
 
 logger = logging.getLogger(__name__)
@@ -417,23 +418,10 @@ async def process_ready_payment_return(
             verified=verified,
         )
     except InternalApiError as error:
-        logger.warning(
-            "Payment return local projection skipped: telegram_id=%s "
-            "access_id=%s code=%s status=%s retryable=%s",
-            telegram_id,
-            access_id,
-            error.code,
-            error.status,
-            error.retryable,
-        )
+        logger.warning("Payment return local projection skipped: %s", api_failure(error))
         return
-    except Exception:
-        logger.warning(
-            "Unexpected payment return local projection error: telegram_id=%s "
-            "access_id=%s",
-            telegram_id,
-            access_id,
-        )
+    except Exception as error:
+        logger.warning("Unexpected payment return local projection error: %s", failure_location(error))
         return
 
     await _render_projection_confirmation(message, materialization)
@@ -490,14 +478,7 @@ async def payment_return_deeplink(
     try:
         result = await internal_api_client.resolve_payment_return(payload)
     except InternalApiError as error:
-        logger.warning(
-            "Payment return resolution failed: telegram_id=%s code=%s "
-            "status=%s retryable=%s",
-            telegram_user.id,
-            error.code,
-            error.status,
-            error.retryable,
-        )
+        logger.warning("Payment return resolution failed: %s", api_failure(error))
         if error.code == "PAYMENT_RETURN_TOKEN_EXPIRED" or error.status == 410:
             text = (
                 "⌛ <b>Ссылка возврата устарела</b>\n\n"
@@ -538,28 +519,15 @@ async def payment_return_deeplink(
             access_id=result["access_id"],
         )
     except InternalApiError as error:
-        logger.warning(
-            "Payment return ready material unavailable: telegram_id=%s "
-            "access_id=%s code=%s status=%s retryable=%s",
-            telegram_user.id,
-            result.get("access_id"),
-            error.code,
-            error.status,
-            error.retryable,
-        )
+        logger.warning("Payment return ready material unavailable: %s", api_failure(error))
         text = (
             payment_return_status_text("access_creating")
             if error.retryable
             else payment_return_status_text("support_error")
         )
         await safe_edit_or_send(message, text, force_new=True)
-    except Exception:
-        logger.exception(
-            "Unexpected payment return ready-material error: telegram_id=%s "
-            "access_id=%s",
-            telegram_user.id,
-            result.get("access_id"),
-        )
+    except Exception as error:
+        logger.error("Unexpected payment return ready-material error: %s", failure_location(error))
         await safe_edit_or_send(
             message,
             payment_return_status_text("support_error"),

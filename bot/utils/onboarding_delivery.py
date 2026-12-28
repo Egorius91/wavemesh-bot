@@ -7,6 +7,7 @@ from typing import Optional
 from aiogram.types import BufferedInputFile, CallbackQuery
 
 from bot.utils.key_generator import generate_link, generate_qr_code
+from bot.services.private_diagnostics import failure_location
 from bot.utils.key_sender_core import format_key_copy_value
 from bot.utils.placeholders import apply_placeholder_replacements
 
@@ -63,11 +64,7 @@ async def send_onboarding_connection(
     try:
         raw_value = await _access_value(key)
     except Exception as exc:
-        logger.warning(
-            "Onboarding access value failed for key_id=%s error=%s",
-            key.get("id"),
-            type(exc).__name__,
-        )
+        logger.warning("Onboarding access value failed: %s", failure_location(exc))
         raw_value = None
 
     if not raw_value:
@@ -126,6 +123,6 @@ async def send_onboarding_connection(
                 text_replacements=replacements,
             )
     except Exception as exc:
-        logger.warning("Could not remember onboarding connection for /yaa: %s", exc)
+        logger.warning("Could not remember onboarding connection for /yaa: %s", failure_location(exc))
 
     return True

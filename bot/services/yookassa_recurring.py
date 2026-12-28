@@ -8,6 +8,7 @@ import aiohttp
 
 from database.requests import get_yookassa_credentials
 from bot.services.billing import build_payment_return_url
+from bot.services.runtime_mode import require_legacy_subscription_billing
 from bot.utils.key_generator import generate_qr_code
 
 logger = logging.getLogger(__name__)
@@ -153,6 +154,8 @@ async def create_yookassa_recurring_payment(
     The idempotence key is deterministic for the internal order. Retrying the
     same order after a timeout therefore cannot create a second charge.
     """
+    # This function is imported by value before the startup wrappers run.
+    require_legacy_subscription_billing()
     idempotence_key = f'sub-rec-{order_id}'
     payload = {
         'amount': {'value': f'{amount_rub:.2f}', 'currency': 'RUB'},

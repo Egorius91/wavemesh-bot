@@ -7,6 +7,7 @@ from typing import Optional
 from aiogram.types import BufferedInputFile, InlineKeyboardMarkup, Message
 
 from bot.services.vpn_api import get_client
+from bot.services.private_diagnostics import failure_location
 from bot.utils.key_generator import generate_link, generate_json, generate_qr_code
 from bot.utils.placeholders import apply_placeholder_replacements
 from bot.utils.text import escape_html
@@ -113,7 +114,7 @@ def _get_key_delivery_markup(
         markup = build_page_keyboard(KEY_DELIVERY_PAGE)
         return markup or fallback_markup
     except Exception as e:
-        logger.warning("Не удалось собрать клавиатуру страницы выдачи ключа: %s", e)
+        logger.warning("Не удалось собрать клавиатуру страницы выдачи ключа: %s", failure_location(e))
         return fallback_markup
 
 
@@ -200,7 +201,7 @@ def _remember_key_delivery_context(
             text_replacements=build_key_delivery_replacements(raw_value),
         )
     except Exception as e:
-        logger.warning("Не удалось сохранить контекст страницы выдачи ключа для /yaa: %s", e)
+        logger.warning("Не удалось сохранить контекст страницы выдачи ключа для /yaa: %s", failure_location(e))
 
 
 async def render_key_delivery_page(
