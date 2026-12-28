@@ -85,6 +85,23 @@ logger = logging.getLogger(__name__)
 _BACKGROUND_TASKS: list[asyncio.Task] = []
 
 
+def _log_legacy_task_state(flag_name: str, *, enabled: bool) -> None:
+    """Keep the original audit labels separate from the task factories."""
+    state = "enabled" if enabled else "disabled"
+    if flag_name == "WAVEMESH_LEGACY_DAILY_TASKS_ENABLED":
+        logger.info("legacy daily tasks %s by WAVEMESH_LEGACY_DAILY_TASKS_ENABLED", state)
+    elif flag_name == "WAVEMESH_LEGACY_UPDATE_CHECK_ENABLED":
+        logger.info("legacy update check %s by WAVEMESH_LEGACY_UPDATE_CHECK_ENABLED", state)
+    elif flag_name == "WAVEMESH_LEGACY_TRAFFIC_SYNC_ENABLED":
+        logger.info("legacy traffic sync %s by WAVEMESH_LEGACY_TRAFFIC_SYNC_ENABLED", state)
+    elif flag_name == "WAVEMESH_LEGACY_EXPIRED_RECONCILER_ENABLED":
+        logger.info("legacy expired subscription reconciler %s by WAVEMESH_LEGACY_EXPIRED_RECONCILER_ENABLED", state)
+    elif flag_name == LEGACY_SUBSCRIPTION_BILLING_FLAG:
+        logger.info("legacy subscription billing %s by WAVEMESH_LEGACY_SUBSCRIPTION_BILLING_ENABLED", state)
+    else:
+        logger.warning("Unclassified legacy background task %s", state)
+
+
 def start_legacy_background_tasks(bot: Bot) -> None:
     """Start optional legacy jobs only after authoritative startup succeeds."""
     if _BACKGROUND_TASKS:
@@ -127,7 +144,7 @@ def start_legacy_background_tasks(bot: Bot) -> None:
                 logger.info("Legacy subscription billing disabled by runtime policy")
                 continue
         elif not env_flag(flag_name, default=not saas_client_mode_enabled()):
-            logger.info("%s disabled by %s", task_name, flag_name)
+            _log_legacy_task_state(flag_name, enabled=False)
             continue
         _BACKGROUND_TASKS.append(
             asyncio.create_task(
@@ -135,7 +152,7 @@ def start_legacy_background_tasks(bot: Bot) -> None:
                 name=task_name.replace(" ", "-"),
             )
         )
-        logger.info("%s enabled by %s", task_name, flag_name)
+        _log_legacy_task_state(flag_name, enabled=True)
 
 
 async def stop_legacy_background_tasks() -> None:
