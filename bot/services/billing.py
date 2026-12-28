@@ -11,8 +11,6 @@ import logging
 import uuid
 import base64
 import aiohttp
-import qrcode
-import io
 import math
 import asyncio
 from collections import defaultdict
@@ -29,6 +27,7 @@ from database.requests import (
     update_referral_stat
 )
 from bot.services.exchange_rate import get_usd_rub_rate
+from bot.utils.key_generator import generate_qr_code
 
 logger = logging.getLogger(__name__)
 
@@ -547,21 +546,7 @@ async def create_yookassa_qr_payment(
                 logger.error(f"ЮКасса API не вернул confirmation_url: {data}")
                 raise RuntimeError("ЮКасса API не вернул данные для QR-кода")
 
-            # Генерируем QR-код из строки оплаты через локальную библиотеку qrcode
-            
-            qr = qrcode.QRCode(
-                version=1,
-                error_correction=qrcode.constants.ERROR_CORRECT_L,
-                box_size=10,
-                border=4,
-            )
-            qr.add_data(qr_url)
-            qr.make(fit=True)
-            
-            img = qr.make_image(fill_color="black", back_color="white")
-            bio = io.BytesIO()
-            img.save(bio, format="PNG")
-            qr_image_data = bio.getvalue()
+            qr_image_data = generate_qr_code(qr_url)
 
             logger.info(
                 f"ЮКасса QR создан: payment_id={data['id']}, order_id={order_id}, "
@@ -693,19 +678,7 @@ async def create_wata_payment(
                 logger.error(f"WATA API не вернул id/url: {data}")
                 raise RuntimeError("WATA API не вернул данные платёжной ссылки")
 
-            qr = qrcode.QRCode(
-                version=1,
-                error_correction=qrcode.constants.ERROR_CORRECT_L,
-                box_size=10,
-                border=4,
-            )
-            qr.add_data(qr_url)
-            qr.make(fit=True)
-
-            img = qr.make_image(fill_color="black", back_color="white")
-            bio = io.BytesIO()
-            img.save(bio, format="PNG")
-            qr_image_data = bio.getvalue()
+            qr_image_data = generate_qr_code(qr_url)
 
             logger.info(
                 f"WATA ссылка создана: link_id={wata_link_id}, order_id={order_id}, "
@@ -880,19 +853,7 @@ async def create_platega_payment(
                 logger.error(f"Platega API не вернул id/url: {data}")
                 raise RuntimeError("Platega API не вернул данные платёжной ссылки")
 
-            qr = qrcode.QRCode(
-                version=1,
-                error_correction=qrcode.constants.ERROR_CORRECT_L,
-                box_size=10,
-                border=4,
-            )
-            qr.add_data(qr_url)
-            qr.make(fit=True)
-
-            img = qr.make_image(fill_color="black", back_color="white")
-            bio = io.BytesIO()
-            img.save(bio, format="PNG")
-            qr_image_data = bio.getvalue()
+            qr_image_data = generate_qr_code(qr_url)
 
             logger.info(
                 f"Platega транзакция создана: id={transaction_id}, order_id={order_id}, "
@@ -1083,19 +1044,7 @@ async def create_cardlink_payment(
                 logger.error(f"Cardlink API не вернул bill_id/url: {data}")
                 raise RuntimeError("Cardlink API не вернул данные платёжной ссылки")
 
-            qr = qrcode.QRCode(
-                version=1,
-                error_correction=qrcode.constants.ERROR_CORRECT_L,
-                box_size=10,
-                border=4,
-            )
-            qr.add_data(qr_url)
-            qr.make(fit=True)
-
-            img = qr.make_image(fill_color="black", back_color="white")
-            bio = io.BytesIO()
-            img.save(bio, format="PNG")
-            qr_image_data = bio.getvalue()
+            qr_image_data = generate_qr_code(qr_url)
 
             logger.info(
                 f"Cardlink счёт создан: bill_id={bill_id}, order_id={order_id}, "

@@ -55,13 +55,18 @@ class AdapterTests(IsolatedAsyncioTestCase):
         client = WaveMeshInternalApiClient()
         request_identity = "fixture0000000000"
         result = {"submission": "OBSERVED", "status": "READY", "access_id": "access-1",
+                  "request_status": "SUCCEEDED", "command_status": "RUNNING",
                   "command_id": "command-1", "assigned_entry_node_id": "node-1", "legacy_key_id": "1",
                   "expires_at": "2026-10-01T00:00:00Z", "can_retry_create": False, "secret": "not forwarded"}
         with patch.object(client, "_request", AsyncMock(return_value=result)) as request:
             observed = await client.get_access_provisioning(request_identity)
             request.assert_awaited_once_with("GET", "bot/access-provisioning", idempotency_key=request_identity)
             self.assertNotIn("secret", observed)
+            self.assertEqual((observed["request_status"], observed["command_status"]), ("SUCCEEDED", "RUNNING"))
         for invalid in (None, {}, {**result, "submission": []}, {**result, "can_retry_create": True},
+                        {**result, "command_status": []}, {**result, "command_status": "UNKNOWN"},
+                        {k: v for k, v in result.items() if k != "command_status"},
+                        {**result, "request_status": None},
                         {**result, "expires_at": "2026-10-01"}, {**result, "access_id": "../foreign"}):
             with self.subTest(invalid=invalid), patch.object(client, "_request", AsyncMock(return_value=invalid)):
                 with self.assertRaises(InternalApiError):

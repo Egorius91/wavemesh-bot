@@ -1,15 +1,15 @@
 """ЮKassa API helpers for initial and recurring subscription payments."""
 import base64
-import io
 import logging
 import uuid
 from typing import Any, Dict, Optional
 
 import aiohttp
-import qrcode
 
 from database.requests import get_yookassa_credentials
 from bot.services.billing import build_payment_return_url
+from bot.services.runtime_mode import require_legacy_subscription_billing
+from bot.utils.key_generator import generate_qr_code
 
 logger = logging.getLogger(__name__)
 
@@ -60,21 +60,6 @@ def _build_receipt(*, amount_rub: float, description: str, order_id: str) -> Dic
             }
         ],
     }
-
-
-def _qr_bytes(url: str) -> bytes:
-    qr = qrcode.QRCode(
-        version=1,
-        error_correction=qrcode.constants.ERROR_CORRECT_L,
-        box_size=10,
-        border=4,
-    )
-    qr.add_data(url)
-    qr.make(fit=True)
-    img = qr.make_image(fill_color='black', back_color='white')
-    bio = io.BytesIO()
-    img.save(bio, format='PNG')
-    return bio.getvalue()
 
 
 async def _response_json(response: aiohttp.ClientResponse) -> Dict[str, Any]:
@@ -150,7 +135,7 @@ async def create_yookassa_initial_subscription_payment(
 
             return {
                 'yookassa_payment_id': data['id'],
-                'qr_image_data': _qr_bytes(qr_url),
+                'qr_image_data': generate_qr_code(qr_url),
                 'qr_url': qr_url,
                 'status': data.get('status', 'pending'),
             }
@@ -169,6 +154,8 @@ async def create_yookassa_recurring_payment(
     The idempotence key is deterministic for the internal order. Retrying the
     same order after a timeout therefore cannot create a second charge.
     """
+    # This function is imported by value before the startup wrappers run.
+    require_legacy_subscription_billing()
     idempotence_key = f'sub-rec-{order_id}'
     payload = {
         'amount': {'value': f'{amount_rub:.2f}', 'currency': 'RUB'},

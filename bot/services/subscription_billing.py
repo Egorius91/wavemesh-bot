@@ -22,6 +22,7 @@ from database.requests import (
     set_vpn_key_expiry,
     update_vpn_key_tariff_and_traffic_limit,
 )
+from bot.services.runtime_mode import require_legacy_subscription_billing
 from bot.services.yookassa_recurring import (
     YooKassaAPIError,
     create_yookassa_recurring_payment,
@@ -235,6 +236,7 @@ async def process_due_subscription(subscription: Dict[str, Any], bot: Bot) -> Di
     """Processes one due subscription without creating duplicate charges."""
     sub_id = int(subscription['id'])
     async with _subscription_locks[sub_id]:
+        require_legacy_subscription_billing()
         amount_rub = float(subscription.get('price_rub') or 0)
         payment_method_id = str(subscription.get('payment_method_id') or '')
         if amount_rub <= 0 or not payment_method_id:
@@ -329,6 +331,7 @@ async def process_due_subscription(subscription: Dict[str, Any], bot: Bot) -> Di
 
 async def process_due_subscriptions(bot: Bot, limit: int = 50) -> Dict[str, int]:
     """Processes subscriptions whose next_charge_at has arrived."""
+    require_legacy_subscription_billing()
     due = get_due_subscriptions(limit=limit)
     stats = {'due': len(due), 'succeeded': 0, 'failed': 0, 'pending': 0, 'errors': 0}
     if not due:

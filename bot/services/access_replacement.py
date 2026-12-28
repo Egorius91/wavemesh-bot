@@ -42,7 +42,12 @@ class ReplacementWorker:
         expiry = datetime.fromisoformat(access["expires_at"].replace("Z", "+00:00"))
         if expiry.tzinfo is None or expiry <= datetime.now(timezone.utc):
             raise JournalConflict("REPLACEMENT_NOT_READY")
-        for value in (access.get("traffic_limit_bytes"), access.get("traffic_used_bytes") or "0"):
+        # The API emits JSON integers. Values beyond JS safe integer precision
+        # require an exact decimal string. Never coerce bool, null or float.
+        used = access.get("traffic_used_bytes", "0")
+        if type(used) is int and 0 <= used < 2**53:
+            used = str(used)
+        for value in (access.get("traffic_limit_bytes"), used):
             if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,19}", value) or int(value) > 2**63-1:
                 raise JournalConflict("REPLACEMENT_NOT_READY")
         return access, material
@@ -56,9 +61,10 @@ class ReplacementWorker:
         active = self.journal.attach_active(callback_key, binding, scope)
         if active:
             return active
-        await self.ready_data(binding, binding["desired_version"])
+        access, _ = await self.ready_data(binding, binding["desired_version"])
         return self.journal.prepare(callback_key=callback_key, scope=scope, binding=binding,
-                                    expected_version=binding["desired_version"], previous_id=previous_id)
+                                    expected_version=binding["desired_version"], previous_id=previous_id,
+                                    observed_used=int(access.get("traffic_used_bytes", "0")))
 
     async def reconcile(self, operation_id, *, explicit=False):
         row = self.journal.claim(operation_id, explicit=explicit)
@@ -71,8 +77,8 @@ class ReplacementWorker:
             if any(binding[f] != row[f] for f in ("access_id", "node_id", "saas_user_id", "user_id")):
                 raise JournalConflict("REPLACEMENT_BINDING_CHANGED")
             if row["phase"] == "QUEUED":
-                await self.ready_data(row, row["expected_version"])
-                self.journal.dispatch(row)
+                access, _ = await self.ready_data(row, row["expected_version"])
+                self.journal.dispatch(row, observed_used=int(access.get("traffic_used_bytes", "0")))
                 response = None
                 try:
                     response = reference(await self.client.replace_access(

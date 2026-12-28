@@ -28,6 +28,10 @@ _PAYMENT_PROVIDERS = frozenset({"YOOKASSA", "PLATEGA"})
 _PAYMENT_PROVIDER_ROLES = frozenset({"DEFAULT", "CHOICE"})
 _TRIAL_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _TRIAL_STATUSES = frozenset({"PENDING", "MATERIALIZING", "READY", "FAILED", "EXPIRED", "DISABLED"})
+_PROVISIONING_COMMAND_STATUSES = frozenset({
+    "PENDING", "LEASED", "RUNNING", "SUCCEEDED", "RETRYABLE_FAILED",
+    "PERMANENT_FAILED", "ROLLED_BACK", "ROLLBACK_FAILED", "CANCELLED",
+})
 
 
 def validate_trial_user_id(value: Any) -> str:
@@ -682,6 +686,9 @@ class WaveMeshInternalApiClient:
         if valid and result["submission"] == "OBSERVED":
             valid = all(isinstance(result.get(k), str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", result[k]) for k in
                         ("access_id", "command_id", "assigned_entry_node_id"))
+            valid = (valid and isinstance(result.get("command_status"), str)
+                     and result["command_status"] in _PROVISIONING_COMMAND_STATUSES
+                     and result.get("request_status") in ("PROCESSING", "SUCCEEDED", "FAILED"))
             valid = valid and isinstance(result.get("legacy_key_id"), str) and result["legacy_key_id"].isdigit()
             try:
                 valid = valid and datetime.fromisoformat(result["expires_at"].replace("Z", "+00:00")).tzinfo is not None
@@ -689,8 +696,11 @@ class WaveMeshInternalApiClient:
                 valid = False
         if not valid:
             raise InternalApiError("Invalid provisioning readback", code="INTERNAL_API_INVALID_RESPONSE")
-        return {k: result.get(k) for k in ("submission", "status", "access_id", "command_id",
-                "assigned_entry_node_id", "legacy_key_id", "expires_at", "can_retry_create")}
+        fields = ("submission", "status", "access_id", "command_id", "assigned_entry_node_id",
+                  "legacy_key_id", "expires_at", "can_retry_create")
+        if result["submission"] == "OBSERVED":
+            fields += ("command_status", "request_status")
+        return {k: result.get(k) for k in fields}
 
     async def get_provisioning_entries(self) -> dict[str, Any]:
         result = await self._request("GET", "bot/provisioning-entries")

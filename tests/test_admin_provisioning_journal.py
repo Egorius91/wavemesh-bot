@@ -20,6 +20,7 @@ class FakeSaas:
     def __init__(self):
         self.calls, self.shadow, self.provisioned = [], None, False
         self.lose, self.ready, self.exists = None, True, False
+        self.command_status, self.request_status = "SUCCEEDED", "SUCCEEDED"
         self.owner, self.binding, self.expiry = "saas-user", "access-1", "2026-10-15T00:00:00Z"
         self.dispatch_entered = self.dispatch_release = None
 
@@ -52,6 +53,7 @@ class FakeSaas:
         if not self.provisioned:
             return {"submission": "UNCONFIRMED", "status": "TIMEOUT", "can_retry_create": False}
         return {"submission": "OBSERVED", "status": "READY" if self.ready else "MATERIALIZING",
+                "command_status": self.command_status, "request_status": self.request_status,
                 "access_id": self.binding, "command_id": "command-1", "assigned_entry_node_id": "node-1",
                 "legacy_key_id": self.shadow["legacy_key_id"], "expires_at": self.expiry, "can_retry_create": False}
 
@@ -268,6 +270,46 @@ class JournalTests(IsolatedAsyncioTestCase):
         result = await ProvisioningWorker(self.client, self.journal).reconcile(row["id"])
         self.assertEqual(result["last_error"], "NODE_SELECTION_REQUIRED")
         self.assertEqual(self.client.calls, [])
+
+    async def test_resumed_worker_waits_for_original_request_and_command_before_projecting(self):
+        row = self.prepare()
+        self.client.command_status = "RUNNING"
+        await ProvisioningWorker(self.client, self.journal).run_once()
+        original = self.journal.get(row["id"])
+        self.assertEqual((original["phase"], original["status"]), ("OBSERVED", "PENDING"))
+        writes = list(self.client.calls)
+        self.assertEqual([kind for kind, _ in writes], ["user", "shadow", "create"])
+        self.now += 60
+        self.client.request_status, self.client.command_status = "PROCESSING", "SUCCEEDED"
+        await ProvisioningWorker(self.client, self.journal).run_once()
+        self.assertEqual(self.journal.get(row["id"])["status"], "PENDING")
+        with self.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM saas_access_projections").fetchone()[0], 0)
+        self.now += 60
+        self.client.request_status = "SUCCEEDED"
+        await ProvisioningWorker(self.client, self.journal).run_once()
+        final = self.journal.get(row["id"])
+        self.assertEqual((final["status"], final["command_id"]), ("DONE", original["command_id"]))
+        self.assertEqual(self.client.calls, writes)
+        with self.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM saas_access_projections").fetchone()[0], 1)
+
+    async def test_stalled_original_command_times_out_without_another_create(self):
+        row = self.prepare()
+        self.client.command_status = "RUNNING"
+        await ProvisioningWorker(self.client, self.journal).run_once()
+        self.now += 900
+        await ProvisioningWorker(self.client, self.journal).run_once()
+        result = self.journal.get(row["id"])
+        self.assertEqual((result["status"], result["phase"]), ("TIMEOUT", "OBSERVED"))
+        self.assertEqual(result["last_error"], "SAAS_PROVISIONING_UNCONFIRMED")
+        self.assertEqual(self.journal.due(), [])
+        self.client.command_status = "CANCELLED"
+        result = await ProvisioningWorker(self.client, self.journal).reconcile(row["id"], explicit=True)
+        self.assertEqual(result["status"], "MANUAL_REVIEW")
+        self.assertEqual(sum(a == "create" for a, _ in self.client.calls), 1)
+        with self.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM saas_access_projections").fetchone()[0], 0)
 
     async def test_saas_terminal_failure_is_visible_without_another_grant(self):
         row = self.prepare()

@@ -34,7 +34,12 @@ from bot.services.internal_api import (
     internal_api_client,
     startup_probe as internal_api_startup_probe,
 )
-from bot.services.runtime_mode import env_flag, saas_client_mode_enabled
+from bot.services.runtime_mode import (
+    LEGACY_SUBSCRIPTION_BILLING_FLAG,
+    env_flag,
+    legacy_subscription_billing_enabled,
+    saas_client_mode_enabled,
+)
 from bot.services.telegram_polling import prepare_polling
 from bot.services.admin_provisioning import start_admin_provisioning_worker, stop_admin_provisioning_worker
 from bot.services.access_replacement import start_access_replacement_worker, stop_access_replacement_worker
@@ -44,6 +49,7 @@ from bot.services.startup_policy import (
 )
 from bot.services.xui_write_guard import install_xui_write_guard
 from bot.services.commercial_write_guard import install_commercial_write_guard
+from bot.services.private_diagnostics import failure_location
 
 scheduler_module.check_and_send_expiry_notifications = clean_expiry_notifications
 run_daily_tasks = scheduler_module.run_daily_tasks
@@ -79,6 +85,23 @@ logger = logging.getLogger(__name__)
 _BACKGROUND_TASKS: list[asyncio.Task] = []
 
 
+def _log_legacy_task_state(flag_name: str, *, enabled: bool) -> None:
+    """Keep the original audit labels separate from the task factories."""
+    state = "enabled" if enabled else "disabled"
+    if flag_name == "WAVEMESH_LEGACY_DAILY_TASKS_ENABLED":
+        logger.info("legacy daily tasks %s by WAVEMESH_LEGACY_DAILY_TASKS_ENABLED", state)
+    elif flag_name == "WAVEMESH_LEGACY_UPDATE_CHECK_ENABLED":
+        logger.info("legacy update check %s by WAVEMESH_LEGACY_UPDATE_CHECK_ENABLED", state)
+    elif flag_name == "WAVEMESH_LEGACY_TRAFFIC_SYNC_ENABLED":
+        logger.info("legacy traffic sync %s by WAVEMESH_LEGACY_TRAFFIC_SYNC_ENABLED", state)
+    elif flag_name == "WAVEMESH_LEGACY_EXPIRED_RECONCILER_ENABLED":
+        logger.info("legacy expired subscription reconciler %s by WAVEMESH_LEGACY_EXPIRED_RECONCILER_ENABLED", state)
+    elif flag_name == LEGACY_SUBSCRIPTION_BILLING_FLAG:
+        logger.info("legacy subscription billing %s by WAVEMESH_LEGACY_SUBSCRIPTION_BILLING_ENABLED", state)
+    else:
+        logger.warning("Unclassified legacy background task %s", state)
+
+
 def start_legacy_background_tasks(bot: Bot) -> None:
     """Start optional legacy jobs only after authoritative startup succeeds."""
     if _BACKGROUND_TASKS:
@@ -106,7 +129,7 @@ def start_legacy_background_tasks(bot: Bot) -> None:
             run_expired_key_reconciler,
         ),
         (
-            "WAVEMESH_LEGACY_SUBSCRIPTION_BILLING_ENABLED",
+            LEGACY_SUBSCRIPTION_BILLING_FLAG,
             "legacy subscription billing",
             lambda: run_subscription_billing_scheduler(
                 bot,
@@ -116,17 +139,20 @@ def start_legacy_background_tasks(bot: Bot) -> None:
     ]
 
     for flag_name, task_name, coroutine_factory in task_specs:
-        default_enabled = not saas_client_mode_enabled()
-        if env_flag(flag_name, default=default_enabled):
-            _BACKGROUND_TASKS.append(
-                asyncio.create_task(
-                    coroutine_factory(),
-                    name=task_name.replace(" ", "-"),
-                )
+        if flag_name == LEGACY_SUBSCRIPTION_BILLING_FLAG:
+            if not legacy_subscription_billing_enabled():
+                logger.info("Legacy subscription billing disabled by runtime policy")
+                continue
+        elif not env_flag(flag_name, default=not saas_client_mode_enabled()):
+            _log_legacy_task_state(flag_name, enabled=False)
+            continue
+        _BACKGROUND_TASKS.append(
+            asyncio.create_task(
+                coroutine_factory(),
+                name=task_name.replace(" ", "-"),
             )
-            logger.info("%s enabled by %s", task_name, flag_name)
-        else:
-            logger.info("%s disabled by %s", task_name, flag_name)
+        )
+        _log_legacy_task_state(flag_name, enabled=True)
 
 
 async def stop_legacy_background_tasks() -> None:
@@ -260,7 +286,7 @@ async def main():
     async def global_error_handler(event: ErrorEvent):
         exception = event.exception
         if isinstance(exception, TelegramNetworkError):
-            logger.warning(f"⚠️ Нет связи с Telegram API: {exception}")
+            logger.warning("Нет связи с Telegram API: %s", failure_location(exception))
             return True
 
         if (
@@ -279,12 +305,12 @@ async def main():
                 except Exception as answer_error:
                     logger.warning(
                         "Не удалось показать уведомление о блокировке legacy-оплаты: %s",
-                        answer_error,
+                        failure_location(answer_error),
                     )
-            logger.warning("Legacy commercial callback blocked safely: %s", exception)
+            logger.warning("Legacy commercial callback blocked safely: %s", failure_location(exception))
             return True
 
-        logger.error(f"Необработанная ошибка: {exception}", exc_info=True)
+        logger.error("Необработанная ошибка: %s", failure_location(exception))
         return True
 
     dp.startup.register(on_startup)
